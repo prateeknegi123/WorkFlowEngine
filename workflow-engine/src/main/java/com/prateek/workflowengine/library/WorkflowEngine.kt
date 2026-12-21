@@ -1,5 +1,6 @@
 package com.prateek.workflowengine.library
 
+import android.util.Log
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineDispatcher
@@ -12,92 +13,6 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
-
-data class ContextKey<T : Any>(val name: String)
-
-/** The single shared data store passed to every task and subflow in a run. */
-class WorkflowContext internal constructor(initialValues: Map<String, Any?> = emptyMap()) {
-    private val values = initialValues.toMutableMap()
-
-    @Synchronized
-    fun put(name: String, value: Any?) {
-        values[name] = value
-    }
-
-    @Synchronized
-    fun putAll(newValues: Map<String, Any?>) {
-        values.putAll(newValues)
-    }
-
-    @Synchronized
-    fun get(name: String): Any? = values[name]
-
-    @Suppress("UNCHECKED_CAST")
-    @Synchronized
-    fun <T : Any> get(key: ContextKey<T>): T? = values[key.name] as? T
-
-    @Synchronized
-    fun snapshot(): Map<String, Any?> = values.toMap()
-}
-
-
-sealed interface WorkflowRoute {
-    data object Continue : WorkflowRoute
-    data class GoTo(val nodeId: String) : WorkflowRoute
-    data class Finish(val result: FlowResult) : WorkflowRoute
-
-    /** Return the task or subflow outcome as the enclosing flow's result. */
-    data object Propagate : WorkflowRoute
-}
-
-sealed interface WorkflowNode {
-    val nodeId: String
-
-    data class Task(
-        override val nodeId: String,
-        val taskId: String,
-        val onSuccess: WorkflowRoute = WorkflowRoute.Continue,
-        val onSkipped: WorkflowRoute = WorkflowRoute.Continue,
-        val onFailure: WorkflowRoute = WorkflowRoute.Propagate
-    ) : WorkflowNode
-
-    data class SubFlow(
-        override val nodeId: String,
-        val flowId: String,
-        val onSuccess: WorkflowRoute = WorkflowRoute.Continue,
-        val onSkipped: WorkflowRoute = WorkflowRoute.Continue,
-        val onFailure: WorkflowRoute = WorkflowRoute.Propagate
-    ) : WorkflowNode
-}
-
-data class WorkflowFlow(val flowId: String, val nodes: List<WorkflowNode>) {
-    init {
-        require(flowId.isNotBlank()) { "Flow id cannot be blank." }
-        require(nodes.map { it.nodeId }.toSet().size == nodes.size) {
-            "Node ids must be unique within flow '$flowId'."
-        }
-        require(nodes.all { it.nodeId.isNotBlank() }) { "Node ids cannot be blank." }
-    }
-}
-
-
-
-sealed interface WorkflowEngineState {
-    data object Idle : WorkflowEngineState
-    data class Running(val flowId: String, val context: WorkflowContext) : WorkflowEngineState
-    data class AwaitingUserInput(
-        val flowId: String,
-        val taskId: String,
-        val requestId: Long,
-        val task: UiWorkflowTask,
-        val context: WorkflowContext
-    ) : WorkflowEngineState
-    data class Finished(
-        val flowId: String,
-        val result: FlowResult,
-        val context: WorkflowContext
-    ) : WorkflowEngineState
-}
 
 /** Executes registered flows and exposes state for a Compose host or a custom UI. */
 class WorkflowEngine(
@@ -161,6 +76,7 @@ class WorkflowEngine(
         context: WorkflowContext,
         ancestors: Set<String>
     ): FlowResult {
+        Log.i("WorkflowEngine", "Flow started: $flowId")
         if (flowId in ancestors) return FlowResult.Failure("Subflow cycle detected at '$flowId'.")
         val flow = registry.flow(flowId)
             ?: return FlowResult.Failure("Flow '$flowId' is not registered.")
@@ -176,23 +92,27 @@ class WorkflowEngine(
 
             val outcome: Any = when (node) {
                 is WorkflowNode.Task -> {
+                    Log.i("WorkflowEngine", "Task started: ${node.taskId} in flow '$flowId'")
                     val taskResult = if (registry.isSkipped(node.taskId)) {
                         TaskResult.Skipped()
                     } else {
                         val task = registry.task(node.taskId)
-                            ?: return FlowResult.Failure("Task '${node.taskId}' is not registered.")
-                        val result = try {
-                            if (task is UiWorkflowTask) awaitUiTask(flowId, task, context)
-                            else task.execute(context)
-                        } catch (cancelled: CancellationException) {
-                            throw cancelled
-                        } catch (error: Exception) {
-                            TaskResult.Failure(
-                                error.message ?: "Task '${node.taskId}' failed unexpectedly."
-                            )
+                        if (task == null) {
+                            TaskResult.Failure("Task '${node.taskId}' is not registered.")
+                        } else {
+                            try {
+                                if (task is UiWorkflowTask) awaitUiTask(flowId, task, context)
+                                else task.execute(context)
+                            } catch (cancelled: CancellationException) {
+                                throw cancelled
+                            } catch (error: Exception) {
+                                TaskResult.Failure(
+                                    error.message ?: "Task '${node.taskId}' failed unexpectedly."
+                                )
+                            }
                         }
-                        result
                     }
+                    Log.i("WorkflowEngine", "Task ended: ${node.taskId} with result: $taskResult")
                     when (taskResult) {
                         is TaskResult.Success -> context.putAll(taskResult.values)
                         is TaskResult.Skipped -> context.putAll(taskResult.values)
@@ -200,6 +120,7 @@ class WorkflowEngine(
                     }
                     taskResult
                 }
+
                 is WorkflowNode.SubFlow -> executeFlow(node.flowId, context, nextAncestors)
             }
 
@@ -209,6 +130,7 @@ class WorkflowEngine(
                     is TaskResult.Skipped -> node.onSkipped
                     is TaskResult.Failure -> node.onFailure
                 }
+
                 is WorkflowNode.SubFlow -> when (outcome as FlowResult) {
                     FlowResult.Success -> node.onSuccess
                     FlowResult.Skipped -> node.onSkipped
@@ -222,6 +144,7 @@ class WorkflowEngine(
                     index = nodeIndices[route.nodeId]
                         ?: return FlowResult.Failure("Unknown node '${route.nodeId}' in flow '$flowId'.")
                 }
+
                 is WorkflowRoute.Finish -> return route.result
                 WorkflowRoute.Propagate -> return when (val value = outcome) {
                     is TaskResult.Success -> FlowResult.Success
